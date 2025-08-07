@@ -1,0 +1,501 @@
+openapi: 3.0.3
+info:
+  title: ProxyTracker API
+  description: |
+    **ProxyTracker** - HTTP proxy service для пересылки запросов на внешние API с полным логированием и мониторингом.
+    
+    ## Основные возможности
+    - Прокси HTTP POST запросов к внешним API
+    - Полное логирование сессий в PostgreSQL
+    - Метрики производительности в Prometheus
+    - Health checks для мониторинга
+    - Статистика по обработанным запросам
+    
+    ## Аутентификация
+    Для доступа к API требуется API ключ в заголовке `X-API-Key`.
+    
+    ## Rate Limiting
+    - API endpoints: 20 запросов в минуту на IP
+    - Monitoring endpoints: 10 запросов в минуту на IP
+    
+  version: 1.0.0
+  contact:
+    name: ProxyTracker Support
+    email: support@proxytracker.com
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+
+servers:
+  - url: https://api.your-domain.com
+    description: Production server
+  - url: http://localhost:8083
+    description: Development server
+
+security:
+  - ApiKeyAuth: []
+
+paths:
+  /api/v1/proxy:
+    post:
+      tags:
+        - Proxy
+      summary: Прокси запрос к внешнему API
+      description: |
+        Основной endpoint для проксирования POST запросов к настроенному внешнему API.
+        
+        **Процесс обработки:**
+        1. Валидация запроса и аутентификации
+        2. Создание сессии и логирование запроса
+        3. Пересылка запроса на внешний API
+        4. Логирование ответа и обновление метрик
+        5. Возврат результата клиенту
+        
+      operationId: proxyRequest
+      requestBody:
+        description: JSON payload для пересылки на внешний API
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                terminalId:
+                  type: string
+                  description: Идентификатор терминала
+                  example: "terminal_001"
+                amount:
+                  type: number
+                  description: Сумма транзакции
+                  example: 100.50
+                currency:
+                  type: string
+                  description: Валюта
+                  example: "USD"
+                timestamp:
+                  type: string
+                  format: date-time
+                  description: Время создания запроса
+                  example: "2024-01-15T10:30:00Z"
+              additionalProperties: true
+              example:
+                terminalId: "terminal_001"
+                amount: 100.50
+                currency: "USD"
+                timestamp: "2024-01-15T10:30:00Z"
+                metadata:
+                  transaction_id: "tx_123456"
+                  merchant_id: "merchant_789"
+      responses:
+        '200':
+          description: Успешная обработка запроса
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  session_id:
+                    type: string
+                    description: Уникальный идентификатор сессии
+                    example: "session_uuid_123"
+                  status:
+                    type: string
+                    description: Статус обработки
+                    example: "success"
+                  response:
+                    type: object
+                    description: Ответ от внешнего API
+                    additionalProperties: true
+                    example:
+                      transaction_id: "ext_tx_789"
+                      status: "approved"
+                      amount: 100.50
+                  duration_ms:
+                    type: integer
+                    description: Время обработки в миллисекундах
+                    example: 1234
+                required:
+                  - session_id
+                  - status
+              examples:
+                success:
+                  summary: Успешный ответ
+                  value:
+                    session_id: "01HGZ8XY9NKRDZPHQCJ5MC4G8E"
+                    status: "success"
+                    response:
+                      transaction_id: "ext_tx_789"
+                      status: "approved"
+                      amount: 100.50
+                    duration_ms: 1234
+        '400':
+          description: Некорректный запрос
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalid_json:
+                  summary: Некорректный JSON
+                  value:
+                    error: "Invalid JSON format"
+                    details: "Unexpected token at position 10"
+                    session_id: "01HGZ8XY9NKRDZPHQCJ5MC4G8E"
+                invalid_content_type:
+                  summary: Неверный Content-Type
+                  value:
+                    error: "Content-Type must be application/json"
+                    session_id: "01HGZ8XY9NKRDZPHQCJ5MC4G8E"
+        '401':
+          description: Недостаточно прав доступа
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                missing_api_key:
+                  summary: Отсутствует API ключ
+                  value:
+                    error: "API key required"
+                    details: "X-API-Key header is missing"
+                invalid_api_key:
+                  summary: Неверный API ключ
+                  value:
+                    error: "Invalid API key"
+        '429':
+          description: Превышен лимит запросов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: "Rate limit exceeded"
+                details: "Too many requests, please try again later"
+        '500':
+          description: Внутренняя ошибка сервера
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                external_api_error:
+                  summary: Ошибка внешнего API
+                  value:
+                    error: "External API error"
+                    details: "Failed to connect to target API"
+                    session_id: "01HGZ8XY9NKRDZPHQCJ5MC4G8E"
+                database_error:
+                  summary: Ошибка базы данных
+                  value:
+                    error: "Database error"
+                    details: "Failed to save session"
+                    session_id: "01HGZ8XY9NKRDZPHQCJ5MC4G8E"
+
+  /api/v1/health:
+    get:
+      tags:
+        - Monitoring
+      summary: Проверка состояния сервиса
+      description: |
+        Endpoint для проверки работоспособности сервиса и его зависимостей.
+        
+        **Проверяемые компоненты:**
+        - Состояние приложения
+        - Подключение к базе данных
+        - Доступность внешнего API (опционально)
+        
+      operationId: healthCheck
+      security: []  # Health check доступен без аутентификации
+      responses:
+        '200':
+          description: Сервис работает нормально
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [healthy, degraded]
+                    description: Общий статус сервиса
+                    example: "healthy"
+                  timestamp:
+                    type: string
+                    format: date-time
+                    description: Время проверки
+                    example: "2024-01-15T10:30:00Z"
+                  version:
+                    type: string
+                    description: Версия приложения
+                    example: "1.0.0"
+                  uptime:
+                    type: string
+                    description: Время работы сервиса
+                    example: "72h30m15s"
+                  checks:
+                    type: object
+                    properties:
+                      database:
+                        $ref: '#/components/schemas/HealthCheck'
+                      external_api:
+                        $ref: '#/components/schemas/HealthCheck'
+                    required:
+                      - database
+                required:
+                  - status
+                  - timestamp
+                  - version
+                  - checks
+              example:
+                status: "healthy"
+                timestamp: "2024-01-15T10:30:00Z"
+                version: "1.0.0"
+                uptime: "72h30m15s"
+                checks:
+                  database:
+                    status: "healthy"
+                    response_time_ms: 5
+                    last_check: "2024-01-15T10:30:00Z"
+                  external_api:
+                    status: "healthy"
+                    response_time_ms: 150
+                    last_check: "2024-01-15T10:29:55Z"
+        '503':
+          description: Сервис недоступен
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [unhealthy]
+                    example: "unhealthy"
+                  timestamp:
+                    type: string
+                    format: date-time
+                    example: "2024-01-15T10:30:00Z"
+                  checks:
+                    type: object
+                    additionalProperties:
+                      $ref: '#/components/schemas/HealthCheck'
+              example:
+                status: "unhealthy"
+                timestamp: "2024-01-15T10:30:00Z"
+                checks:
+                  database:
+                    status: "unhealthy"
+                    error: "Connection timeout"
+                    last_check: "2024-01-15T10:30:00Z"
+
+  /api/v1/stats:
+    get:
+      tags:
+        - Monitoring
+      summary: Статистика обработки запросов
+      description: |
+        Получение статистики по обработанным запросам за различные периоды.
+        
+        **Доступные метрики:**
+        - Общее количество запросов
+        - Количество успешных/неуспешных запросов
+        - Среднее время обработки
+        - Статистика по временным периодам
+        
+      operationId: getStats
+      parameters:
+        - name: period
+          in: query
+          description: Период для статистики
+          required: false
+          schema:
+            type: string
+            enum: [hour, day, week, month]
+            default: day
+        - name: limit
+          in: query
+          description: Максимальное количество записей
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+      responses:
+        '200':
+          description: Статистика успешно получена
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  period:
+                    type: string
+                    description: Период статистики
+                    example: "day"
+                  total_requests:
+                    type: integer
+                    description: Общее количество запросов
+                    example: 1250
+                  successful_requests:
+                    type: integer
+                    description: Количество успешных запросов
+                    example: 1180
+                  failed_requests:
+                    type: integer
+                    description: Количество неуспешных запросов
+                    example: 70
+                  success_rate:
+                    type: number
+                    format: float
+                    description: Процент успешных запросов
+                    example: 94.4
+                  average_duration_ms:
+                    type: number
+                    format: float
+                    description: Среднее время обработки в миллисекундах
+                    example: 1456.7
+                  min_duration_ms:
+                    type: integer
+                    description: Минимальное время обработки
+                    example: 234
+                  max_duration_ms:
+                    type: integer
+                    description: Максимальное время обработки
+                    example: 5670
+                  timestamp:
+                    type: string
+                    format: date-time
+                    description: Время генерации статистики
+                    example: "2024-01-15T10:30:00Z"
+                required:
+                  - period
+                  - total_requests
+                  - successful_requests
+                  - failed_requests
+                  - success_rate
+                  - average_duration_ms
+                  - timestamp
+        '400':
+          description: Некорректные параметры запроса
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Недостаточно прав доступа
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /metrics:
+    get:
+      tags:
+        - Monitoring
+      summary: Prometheus метрики
+      description: |
+        Endpoint для сбора метрик в формате Prometheus.
+        
+        **Доступные метрики:**
+        - `proxytracker_request_duration_seconds` - время обработки запросов
+        - `proxytracker_total_requests_total` - общее количество запросов
+        - `proxytracker_error_requests_total` - количество ошибок
+        - `proxytracker_response_size_bytes` - размер ответов
+        - `proxytracker_request_size_bytes` - размер запросов
+        - `proxytracker_health_status` - статус компонентов
+        
+      operationId: getMetrics
+      security: []  # Метрики могут быть доступны без аутентификации
+      responses:
+        '200':
+          description: Метрики в формате Prometheus
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: |
+                # HELP proxytracker_request_duration_seconds Duration of HTTP requests
+                # TYPE proxytracker_request_duration_seconds histogram
+                proxytracker_request_duration_seconds_bucket{status="200",method="POST",le="0.005"} 100
+                proxytracker_request_duration_seconds_bucket{status="200",method="POST",le="0.01"} 250
+                proxytracker_request_duration_seconds_bucket{status="200",method="POST",le="0.025"} 450
+                proxytracker_request_duration_seconds_bucket{status="200",method="POST",le="0.05"} 680
+                proxytracker_request_duration_seconds_bucket{status="200",method="POST",le="0.1"} 890
+                proxytracker_request_duration_seconds_bucket{status="200",method="POST",le="0.25"} 950
+                proxytracker_request_duration_seconds_bucket{status="200",method="POST",le="0.5"} 980
+                proxytracker_request_duration_seconds_bucket{status="200",method="POST",le="1"} 995
+                proxytracker_request_duration_seconds_bucket{status="200",method="POST",le="2.5"} 999
+                proxytracker_request_duration_seconds_bucket{status="200",method="POST",le="5"} 1000
+                proxytracker_request_duration_seconds_bucket{status="200",method="POST",le="10"} 1000
+                proxytracker_request_duration_seconds_bucket{status="200",method="POST",le="+Inf"} 1000
+                proxytracker_request_duration_seconds_sum{status="200",method="POST"} 45.67
+                proxytracker_request_duration_seconds_count{status="200",method="POST"} 1000
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: API ключ для аутентификации
+
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Сообщение об ошибке
+          example: "Invalid request"
+        details:
+          type: string
+          description: Дополнительная информация об ошибке
+          example: "Request body is required"
+        session_id:
+          type: string
+          description: Идентификатор сессии (если доступен)
+          example: "01HGZ8XY9NKRDZPHQCJ5MC4G8E"
+        timestamp:
+          type: string
+          format: date-time
+          description: Время возникновения ошибки
+          example: "2024-01-15T10:30:00Z"
+      required:
+        - error
+        - timestamp
+
+    HealthCheck:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [healthy, unhealthy, degraded]
+          description: Статус компонента
+          example: "healthy"
+        response_time_ms:
+          type: integer
+          description: Время ответа в миллисекундах
+          example: 5
+        last_check:
+          type: string
+          format: date-time
+          description: Время последней проверки
+          example: "2024-01-15T10:30:00Z"
+        error:
+          type: string
+          description: Описание ошибки (только при статусе unhealthy)
+          example: "Connection timeout"
+      required:
+        - status
+        - last_check
+
+tags:
+  - name: Proxy
+    description: Основные операции проксирования
+  - name: Monitoring
+    description: Мониторинг и health checks
+
+externalDocs:
+  description: Документация ProxyTracker на GitHub
+  url: https://github.com/your-org/proxytracker
